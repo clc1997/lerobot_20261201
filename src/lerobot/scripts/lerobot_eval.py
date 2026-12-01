@@ -284,6 +284,7 @@ def rollout(
 
     step = 0
     # Keep track of which environments are done.
+    # 控制交互次数
     done = np.array([False] * env.num_envs)
     max_steps = env.call("_max_episode_steps")[0]
     if max_episode_steps is not None:
@@ -303,11 +304,14 @@ def rollout(
     check_env_attributes_and_types(env)
     try:
         while not np.all(done) and step < max_steps:
+            # ========== 观察阶段 ==========
+            # (1) 整理数据格式以匹配lerobot格式
             # Numpy array to tensor and changing dictionary keys to LeRobot policy format.
             observation = prepare_observation(observation)
             if return_observations:
                 all_observations.append(deepcopy(observation))
 
+            # (2) 告知smolvla推理模型任务内容，以理解接收的观察状态
             # Infer "task" from sub-environments (prefer natural language description).
             # env.call() works with both SyncVectorEnv and AsyncVectorEnv.
             try:
@@ -319,17 +323,23 @@ def rollout(
                     observation["task"] = [""] * env.num_envs
 
             # Apply environment-specific preprocessing (e.g., IsaaclabArenaProcessorStep for Isaac Lab Arena)
+            # (3) 告知模型任务内容：图像内表示任务文字,除非自己增加任务切换逻辑，否则只标识最终任务目标内容
             observation = env_preprocessor(observation)
-
+            # (4) 整理成smolvla的输入格式
             observation = preprocessor(observation)
+
+            # ========== 计算阶段 ==========
             with torch.inference_mode():
+            # (1) 取得下一步动作。动作队列为空则预测，否则取出剩余动作
                 action = transition_to_policy_action(
                     policy_output_to_transition(policy.select_action(observation))
                 )
+            # (2) 收集模型预测画面的中间数据 - 适用于世界模型，跟smolvla无关
             if predicted_latents_callback is not None:
                 predicted_latents_callback(policy)
+            # (3) 模型输出后归一化处理等
             action = postprocessor(action)
-
+            # (4) 动作对执行环境做适配
             action_transition = {ACTION: action}
             action_transition = env_postprocessor(action_transition)
             action = action_transition[ACTION]
@@ -338,11 +348,16 @@ def rollout(
             action_numpy: np.ndarray = action.to("cpu").numpy()
             assert action_numpy.ndim == 2, "Action dimensions should be (batch, action_dim)"
 
-            # Apply the next action.
+            # ========== 执行阶段 ==========
+            # 执行动作，取得执行后的反馈 Apply the next action.
             observation, reward, terminated, truncated, info = env.step(action_numpy)
+
+             # ========== 验证阶段 ==========           
+            # (1) 收集实际执行画面
             if render_callback is not None:
                 render_callback(env)
 
+            # (2) 获取成功标志
             # VectorEnv stores is_success in `info["final_info"][env_index]["is_success"]`. "final_info" isn't
             # available if none of the envs finished.
             if "final_info" in info:
@@ -373,12 +388,14 @@ def rollout(
             else:
                 successes = [False] * env.num_envs
 
+            # (3) 判断是否回合结束
             episode_ends = terminated | truncated
             # The rollout can end before the simulator declares the episode over.
             # Use the same boundary in the recorded datasets and returned transitions.
             if step + 1 == max_steps:
                 episode_ends = np.ones_like(episode_ends, dtype=bool)
 
+            # (4) 可选：把交互过程录成数据集
             if recording_datasets is not None and raw_observation is not None:
                 for env_idx in range(env.num_envs):
                     if done[env_idx]:
@@ -398,6 +415,7 @@ def rollout(
                         recording_datasets[env_idx].save_episode()
                 raw_observation = deepcopy(observation)
 
+            # (5) 更新执行状态，保存本步结果
             done = episode_ends | done
 
             all_actions.append(torch.from_numpy(action_numpy))
@@ -435,6 +453,7 @@ def rollout(
         all_observations.append(deepcopy(observation))
 
     # Stack the sequence along the first dimension so that we have (batch, sequence, *) tensors.
+    # 退出循环后，整理并返回整段轨迹
     ret = {
         ACTION: torch.stack(all_actions, dim=1),
         "reward": torch.stack(all_rewards, dim=1),
@@ -496,6 +515,7 @@ def eval_policy(
     if max_episodes_rendered > 0 and not videos_dir:
         raise ValueError("If max_episodes_rendered > 0, videos_dir must be provided.")
 
+    # eval-policy是通用评估函数，还有适配判断是否保存世界模型预测的未来画面的功能
     # World-model policies (e.g. LingBot-VA) opt into predicted-video saving via their config.
     save_predicted_video = save_predicted_video or bool(
         getattr(getattr(policy, "config", None), "save_predicted_video", False)
@@ -511,16 +531,20 @@ def eval_policy(
         if not isinstance(policy, PeftModel):
             raise exc
 
+    # 记录开始评估时间
     start = time.time()
     # Preserve the mode for direct callers. eval_policy_all scopes the mode
     # around all tasks so parallel evaluations cannot race with each other.
     was_training = policy.training
+    # 切换评估模式
     policy.eval()
 
     # Determine how many batched rollouts we need to get n_episodes. Note that if n_episodes is not evenly
     # divisible by env.num_envs we end up discarding some data in the last batch.
+    # 计算需要运算的批次
     n_batches = n_episodes // env.num_envs + int((n_episodes % env.num_envs) != 0)
 
+    # 初始化用于收集结果的列表和计数器
     # Keep track of some metrics.
     sum_rewards = []
     max_rewards = []
@@ -568,6 +592,7 @@ def eval_policy(
 
     # we dont want progress bar when we use slurm, since it clutters the logs
     progbar = trange(n_batches, desc="Stepping through eval batches", disable=inside_slurm())
+    # 每批评估的种子和windows ubuntu交互入口
     for batch_ix in progbar:
         # Cache frames for rendering videos. Each item will be (b, h, w, c), and the list indexes the rollout
         # step.
@@ -577,12 +602,15 @@ def eval_policy(
         if save_predicted_video:
             pred_latents: list[torch.Tensor] = []
 
+        # 为当前批次准备种子
         if start_seed is None:
             seeds = None
         else:
             seeds = range(
                 start_seed + (batch_ix * env.num_envs), start_seed + ((batch_ix + 1) * env.num_envs)
             )
+        # 开始本次实验回合 -- 包括多次动作交互(ubuntu执行动作，返回给windows一次观察，windows制定新的动作传递给Ubuntu.
+        # 直到任务成功，或步数用尽。windows制定的动作可能是基于smolvla的推测，也可能是上一次推测的剩余)
         rollout_data = rollout(
             env=env,
             policy=policy,
@@ -823,24 +851,27 @@ def eval_main(cfg: EvalPipelineConfig) -> None:
         # EvalPipelineConfig.__post_init__ always assigns a default output_dir.
         raise ValueError("EvalPipelineConfig.output_dir is not set.")
 
-    # Check device is available
+    # 确认推理设备是否可用
     device = get_safe_torch_device(cfg.policy.device, log=True)
 
     torch.backends.cudnn.benchmark = True
     if cfg.tf32 is not None:
         torch.backends.cuda.matmul.allow_tf32 = cfg.tf32
         torch.backends.cudnn.allow_tf32 = cfg.tf32
+     # 设置随机种子
     set_seed(cfg.seed)
 
     logging.info(colored("Output dir:", "yellow", attrs=["bold"]) + f" {cfg.output_dir}")
-
+    
     logging.info(f"Making environment (batch_size={cfg.eval.batch_size}, async={cfg.eval.use_async_envs}).")
+    # 根据 Ubuntu 地址创建远程环境客户端，并查询服务描述
     envs = make_env(
         cfg.env,
         n_envs=cfg.eval.batch_size,
         use_async_envs=cfg.eval.use_async_envs,
     )
 
+    # 准备环境输入、输出适配组件
     # Environment-specific preprocessor and postprocessor (e.g. for LIBERO environments), built before
     # admission: a checkpoint is admitted on the observation and the action they produce.
     env_preprocessor, env_postprocessor = make_env_pre_post_processors(env_cfg=cfg.env, policy_cfg=cfg.policy)
@@ -860,6 +891,7 @@ def eval_main(cfg: EvalPipelineConfig) -> None:
             env_postprocessor=env_postprocessor,
         )
 
+    # 加载 SmolVLA 模型(加载已经下载的权重)
     logging.info("Making policy.")
     policy = make_policy(
         cfg=cfg.policy,
@@ -867,14 +899,17 @@ def eval_main(cfg: EvalPipelineConfig) -> None:
         rename_map=cfg.rename_map,
     )
 
+    # 将模型设为评估模式
     policy.eval()
 
-    # The inference device is automatically set to match the detected hardware, overriding any previous device settings from training to ensure compatibility.
+    # The inference device is automatically set to match the detected hardware, 
+    # overriding any previous device settings from training to ensure compatibility.
     preprocessor_overrides = {
         "device_processor": {"device": str(policy.config.device)},
         "rename_observations_processor": {"rename_map": cfg.rename_map},
     }
 
+    # 准备模型的预处理、后处理组件
     preprocessor, postprocessor = make_pre_post_processors(
         policy_cfg=cfg.policy,
         pretrained_path=cfg.policy.pretrained_path,
@@ -886,6 +921,8 @@ def eval_main(cfg: EvalPipelineConfig) -> None:
     max_episodes_rendered = 0 if cfg.eval.recording else 10
     videos_dir = None if cfg.eval.recording else Path(cfg.output_dir) / "videos"
 
+    # 开始执行各个任务的评估，进入动作循环
+    # windows：获取观察 → 预测动作 → 发送动作 → 接收新观察
     with torch.no_grad(), torch.autocast(device_type=device.type) if cfg.policy.use_amp else nullcontext():
         info = eval_policy_all(
             envs=envs,

@@ -11,7 +11,10 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-
+#
+# client.py 模块
+# ├─ EnvClient         负责网络请求
+# └─ RemoteVectorEnv   提供 reset、step 等环境接口
 """Client for the env server."""
 
 import logging
