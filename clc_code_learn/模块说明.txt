@@ -1,0 +1,95 @@
+LeRobot 四个核心流程：功能、代码入口与阅读重点
+
+对应图片：
+1采集数据
+2训练模型
+3仿真评估
+4真机部署
+
+代码根目录：E:\subject\idea\code\lerobot_20261201\lerobot_20261201
+下文文件路径均相对该目录。行号基于当前本地代码快照。
+
+一、采集数据
+
+功能：通过遥操作设备控制机器人，同步采集相机图像、机器人状态、动作与任务描述，按 episode 保存为 LeRobotDataset，作为训练数据。支持续录、重录、视频编码及按配置上传 Hub。
+
+输入：机器人及相机配置、遥操作配置、任务描述、采样频率和采集时长。
+输出：包含表格数据、视频或图片及元信息的数据集。
+
+代码入口：
+- src/lerobot/scripts/lerobot_record.py:602，main()：注册插件并启动采集。
+- src/lerobot/scripts/lerobot_record.py:394，record()：创建资源、连接设备、管理 episode 与清理。
+- src/lerobot/scripts/lerobot_record.py:232，record_loop()：逐帧读取观测、取得动作、驱动机器人并记录。
+- src/lerobot/datasets/lerobot_dataset.py:52，LeRobotDataset：数据集访问与写入门面。
+- src/lerobot/datasets/dataset_writer.py:101，DatasetWriter：具体帧写入、episode 保存与编码管理。
+
+重点关注：
+1. 特征契约：相机名称、关节名称、数据类型、维度及顺序应与 dataset_features 一致。
+2. 采样时序：相机读取、控制频率和编码开销共同影响观测与动作的时间对应关系。
+3. 动作语义：遥操作动作、模型训练动作和硬件命令可能经过不同转换。当前 record_loop 保存 action_values，未使用 send_action() 返回的 _sent_action；驱动若再次裁剪动作，记录值可能与实际下发值不同。
+4. episode 管理：检查重录缓冲清理、恢复录制、保存时机及退出时 finalize 行为。
+
+二、训练模型
+
+功能：读取采集或已有数据集，创建或加载策略模型，对输入进行预处理，通过损失与梯度更新参数，输出可部署检查点。支持配置驱动、续训、混合精度和分布式训练；本图主要描述策略训练。
+
+输入：数据集、策略配置或预训练权重、优化器配置及计算资源。
+输出：模型权重、模型配置、前后处理器与训练恢复状态；具体内容取决于检查点格式。
+
+代码入口：
+- src/lerobot/scripts/lerobot_train.py:1072，main()：训练命令入口。
+- src/lerobot/scripts/lerobot_train.py:529，train()：训练流程总编排。
+- src/lerobot/scripts/lerobot_train.py:181，update_policy()：损失计算、反向传播及参数更新。
+- src/lerobot/scripts/lerobot_train.py:325，make_dataloaders()：数据加载与采样组织。
+- src/lerobot/datasets/factory.py:228，make_train_eval_datasets()：构建训练与验证数据。
+- src/lerobot/policies/factory.py:263，make_policy()：创建对应策略。
+- src/lerobot/policies/factory.py:161，make_pre_post_processors()：创建或加载模型处理流水线。
+
+重点关注：
+1. 时间窗口与采样：历史观测、未来动作、episode 边界与 padding 是否符合模型要求。
+2. 输入和损失：检查 batch 字段、shape、归一化统计量，以及具体策略 forward() 的损失定义。
+3. 更新节奏：区分 batch、梯度累积微步和实际参数更新，检查裁剪与调度器行为。
+4. 检查点与续训：除权重，还要关注优化器、调度器、随机数状态和采样进度。部署需要匹配的处理器。
+
+三、仿真评估
+
+功能：把训练后的策略放入兼容仿真任务中，执行“观测—预测动作—环境反馈”的闭环，统计成功率、奖励等指标，并按配置保存视频或评估数据。支持本地或远程环境。
+
+输入：模型检查点、兼容环境与任务配置、评估轮数和随机种子。
+输出：逐 episode、逐任务及整体评估指标，以及可选视频或数据。
+
+代码入口：
+- src/lerobot/scripts/lerobot_eval.py:1282，main()：评估命令入口。
+- src/lerobot/scripts/lerobot_eval.py:840，eval_main()：环境和模型准备、兼容性检查与结果输出。
+- src/lerobot/scripts/lerobot_eval.py:1123，eval_policy_all()：多任务评估调度。
+- src/lerobot/scripts/lerobot_eval.py:482，eval_policy()：组织某个环境的评估 episode。
+- src/lerobot/scripts/lerobot_eval.py:174，rollout()：单批 episode 的动作闭环。
+- src/lerobot/envs/factory.py:80，make_env()：创建本地或远程环境。
+
+重点关注：
+1. 环境兼容性：观测字段、相机、动作维度、顺序、单位与语义必须匹配模型。真机数据训练出的模型并不能自动适配任意仿真任务。
+2. 两层处理：环境前后处理器适配仿真接口，模型前后处理器保持训练时的数据表示，二者职责不同。
+3. 策略状态：select_action() 可能消费已有动作队列；episode 切换时要正确重置模型和处理器。
+4. 指标统计：检查 terminated、truncated、is_success 和并行环境 episode 边界的处理，结合任务与随机种子理解结果。
+
+四、真机部署
+
+功能：把策略接入真实机器人，循环读取观测、取得动作并下发硬件。部署策略可扩展自主执行、连续录制、片段保存及人工接管；推理支持 sync、rtc 和 remote 后端。
+
+输入：模型或远程部署配置、硬件配置、任务指令、运行策略和控制频率。
+输出：机器人动作、运行状态，以及按策略配置生成的录制数据。
+
+代码入口：
+- src/lerobot/scripts/lerobot_rollout.py:286，main()：部署命令入口。
+- src/lerobot/scripts/lerobot_rollout.py:228，rollout()：启动、执行与清理部署会话。
+- src/lerobot/rollout/context.py:478，build_rollout_context()：组装模型、处理器、硬件及推理引擎。
+- src/lerobot/rollout/strategies/base.py:31，BaseStrategy：基础自主控制循环。
+- src/lerobot/rollout/strategies/core.py:505，send_next_action()：统一动作消费与下发入口。
+- src/lerobot/inference/base.py:130，InferenceEngine：推理引擎接口。
+- src/lerobot/inference/execution.py:143，ChunkRuntime：异步动作块执行状态管理。
+
+重点关注：
+1. 硬件映射：相机名称、关节顺序、动作单位、绝对或相对动作及控制方式应与模型一致。
+2. 推理与控制分工：sync 在控制线程调用模型；rtc 在本地后台推理；remote 在策略服务端推理，机器人侧继续承担硬件控制。
+3. 动作有效性：检查任务切换、观测时效、队列失效、动作插值、hold 以及下发前的执行许可。
+4. 扩展位置：模型行为看 policies；异步推理看 inference / remote_inference；录制与接管看 rollout/strategies；硬件读写看 robots 及相应驱动。
